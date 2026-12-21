@@ -18,7 +18,7 @@ namespace QvPen.UdonScript
     [UdonBehaviourSyncMode(BehaviourSyncMode.NoVariableSync)]
     public class QvPen_Pen : UdonSharpBehaviour
     {
-        public const string version = "v3.3.15";
+        public const string version = "v3.3.16";
 
         #region Field
 
@@ -273,14 +273,12 @@ namespace QvPen.UdonScript
             inkColliderLayerMask = 1 << inkColliderLayer;
 
             inkPrefab.gameObject.layer = inkMeshLayer;
-            trailRenderer.gameObject.layer = inkMeshLayer;
             inkPrefabCollider.gameObject.layer = inkColliderLayer;
 
 #if UNITY_STANDALONE
             var material = penManager.pcInkMaterial;
 
             inkPrefab.material = material;
-            trailRenderer.material = material;
 
             if (Utilities.IsValid(material))
             {
@@ -299,28 +297,18 @@ namespace QvPen.UdonScript
                 inkPrefab.GetPropertyBlock(propertyBlock);
                 propertyBlock.SetFloat("_Width", inkWidth);
                 inkPrefab.SetPropertyBlock(propertyBlock);
-
-                trailRenderer.widthMultiplier = 0f;
-                propertyBlock.Clear();
-                trailRenderer.GetPropertyBlock(propertyBlock);
-                propertyBlock.SetFloat("_Width", inkWidth);
-                trailRenderer.SetPropertyBlock(propertyBlock);
             }
             else
             {
                 inkPrefab.widthMultiplier = inkWidth;
-                trailRenderer.widthMultiplier = inkWidth;
             }
 #else
             var material = penManager.questInkMaterial;
             inkPrefab.material = material;
-            trailRenderer.material = material;
             inkPrefab.widthMultiplier = inkWidth;
-            trailRenderer.widthMultiplier = inkWidth;
 #endif
 
             inkPrefab.colorGradient = penManager.colorGradient;
-            trailRenderer.colorGradient = penManager.colorGradient;
 
             surftraceMask = penManager.surftraceMask;
         }
@@ -617,6 +605,9 @@ namespace QvPen.UdonScript
         private readonly Collider[] results4 = new Collider[4];
         public override void PostLateUpdate()
         {
+            if (currentState == QvPen_Pen_State.PenUsing)
+                UpdateDrawingPreview();
+
             if (!isUser)
                 return;
 
@@ -847,6 +838,12 @@ namespace QvPen.UdonScript
 
         private void OnDisable()
         {
+            if (currentState == QvPen_Pen_State.PenUsing)
+            {
+                ResetDrawing();
+                currentState = QvPen_Pen_State.PenIdle;
+            }
+
             if (Utilities.IsValid(inkPool))
                 inkPool.gameObject.SetActive(false);
         }
@@ -992,7 +989,12 @@ namespace QvPen.UdonScript
         {
             inkPositionChild.transform.GetPositionAndRotation(out var inkPosition, out var inkRotation);
             trailRenderer.transform.SetPositionAndRotation(inkPosition, inkRotation);
+            trailRenderer.forceRenderingOff = true;
             trailRenderer.gameObject.SetActive(true);
+
+            // Reuse the inactive ink template as a preview. Its collider stays inactive.
+            inkPrefab.positionCount = 0;
+            inkPrefab.gameObject.SetActive(true);
 
             if (isUser && !isUserInVR && _hasPickupHandTrackingType)
             {
@@ -1003,55 +1005,49 @@ namespace QvPen.UdonScript
             }
         }
 
-        private void FinishDrawing()
+        private void UpdateDrawingPreview()
         {
-            if (isUser)
-            {
-                var inkId = penManager.InkId;
+            // The pen's infinite-lifetime trail appends points in drawing order.
+            // Refresh the previous tip as well, without allocating a buffer per frame.
+            var count = trailRenderer.positionCount;
+            var previousCount = inkPrefab.positionCount;
+            if (count != previousCount)
+                inkPrefab.positionCount = count;
 
-                var inkIdVector = QvPenUtilities.Int32ToVector3(inkId);
-                var data = PackData(trailRenderer, QvPen_Pen_Mode.Draw, inkIdVector, localPlayerIdVector);
+            var start = count < previousCount ? 0 : Mathf.Max(0, previousCount - 1);
+            for (var i = start; i < count; i++)
+                inkPrefab.SetPosition(i, trailRenderer.GetPosition(i));
+        }
 
-                AddLocalInkHistory(inkId);
-
-                penManager._IncrementInkId();
-
-                _SendData(data);
-            }
-
+        private void ResetDrawing()
+        {
+            inkPrefab.gameObject.SetActive(false);
+            inkPrefab.positionCount = 0;
             trailRenderer.gameObject.SetActive(false);
             trailRenderer.Clear();
         }
 
-        private Vector3[] PackData(TrailRenderer trailRenderer, QvPen_Pen_Mode mode, Vector3 inkIdVector, Vector3 ownerIdVector)
+        private void FinishDrawing()
         {
-            if (!Utilities.IsValid(trailRenderer))
-                return null;
+            if (!isUser)
+            {
+                ResetDrawing();
+                return;
+            }
 
-            var positionCount = trailRenderer.positionCount;
+            // Include samples taken since the last preview update, then restore the
+            // inactive template before _SendData instantiates the committed stroke.
+            UpdateDrawingPreview();
+            var inkId = penManager.InkId;
+            var inkIdVector = QvPenUtilities.Int32ToVector3(inkId);
+            var data = _PackData(inkPrefab, QvPen_Pen_Mode.Draw, inkIdVector, localPlayerIdVector);
+            ResetDrawing();
+            if (data == null)
+                return;
 
-            if (positionCount == 0)
-                return null;
-
-            var positions = new Vector3[positionCount];
-
-            trailRenderer.GetPositions(positions);
-
-            System.Array.Reverse(positions);
-
-            var data = new Vector3[positionCount + GetFooterSize(mode)];
-
-            System.Array.Copy(positions, data, positionCount);
-
-            var modeAsInt = (int)mode; // Compiler bug
-
-            SetData(data, FOOTER_ELEMENT_DATA_INFO, new Vector3(localPlayerId, modeAsInt, GetFooterSize(mode)));
-            SetData(data, FOOTER_ELEMENT_PEN_ID, penIdVector);
-            SetData(data, FOOTER_ELEMENT_INK_ID, inkIdVector);
-            SetData(data, FOOTER_ELEMENT_OWNER_ID, ownerIdVector);
-            SetData(data, FOOTER_ELEMENT_DRAW_INK_INFO, new Vector3(inkMeshLayer, inkColliderLayer, enabledLateSync ? 1f : 0f));
-
-            return data;
+            AddLocalInkHistory(inkId);
+            penManager._IncrementInkId();
+            _SendData(data);
         }
 
         public Vector3[] _PackData(LineRenderer lineRenderer, QvPen_Pen_Mode mode, Vector3 inkIdVector, Vector3 ownerIdVector)
