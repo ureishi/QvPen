@@ -18,7 +18,7 @@ namespace QvPen.UdonScript
     [UdonBehaviourSyncMode(BehaviourSyncMode.NoVariableSync)]
     public class QvPen_Pen : UdonSharpBehaviour
     {
-        public const string version = "v3.3.16";
+        public const string version = "v3.3.17";
 
         #region Field
 
@@ -142,6 +142,7 @@ namespace QvPen.UdonScript
         private float prevClickTime;
         private float clickPosInterval = 0.01f; // Default: Quest
         private Vector3 prevClickPos;
+        private int prevClickInkId = -1;
 
         // State
         private QvPen_Pen_State currentState = QvPen_Pen_State.PenIdle;
@@ -330,6 +331,8 @@ namespace QvPen.UdonScript
 
         public const int FOOTER_ELEMENT_DRAW_INK_INFO = 4;
         public const int FOOTER_ELEMENT_DRAW_LENGTH = 5;
+
+        private const int MIN_STROKE_POSITION_COUNT = 2;
 
         public const int FOOTER_ELEMENT_ERASE_LENGTH = 4;
         public const int FOOTER_ELEMENT_ERASE_USER_INK_LENGTH = 4;
@@ -748,8 +751,13 @@ namespace QvPen.UdonScript
                 switch (currentState)
                 {
                     case QvPen_Pen_State.PenIdle:
-                        if (Vector3.Distance(inkPosition.position, prevClickPos) > 0f)
-                            _UndoDraw();
+                        // A short first click may not have produced a stroke to undo.
+                        if (prevClickInkId >= 0 && Vector3.Distance(inkPosition.position, prevClickPos) > 0f
+                            && manager.HasInk(penId, prevClickInkId))
+                        {
+                            _TakeOwnership();
+                            SendEraseInk(penId, prevClickInkId);
+                        }
 
                         SendCustomNetworkEvent(NetworkEventTarget.All, nameof(ChangeStateToEraseIdle));
                         break;
@@ -765,6 +773,7 @@ namespace QvPen.UdonScript
             {
                 prevClickTime = Time.time;
                 prevClickPos = inkPosition.position;
+                prevClickInkId = -1;
                 switch (currentState)
                 {
                     case QvPen_Pen_State.PenIdle:
@@ -1045,6 +1054,7 @@ namespace QvPen.UdonScript
             if (data == null)
                 return;
 
+            prevClickInkId = inkId;
             AddLocalInkHistory(inkId);
             penManager._IncrementInkId();
             _SendData(data);
@@ -1057,7 +1067,7 @@ namespace QvPen.UdonScript
 
             var positionCount = lineRenderer.positionCount;
 
-            if (positionCount == 0)
+            if (positionCount < MIN_STROKE_POSITION_COUNT)
                 return null;
 
             var positions = new Vector3[positionCount];
@@ -1176,6 +1186,10 @@ namespace QvPen.UdonScript
 
         private void CreateInkInstance(Vector3[] data)
         {
+            var positionCount = data.Length - GetFooterLength(data);
+            if (positionCount < MIN_STROKE_POSITION_COUNT)
+                return;
+
             var penIdVector = GetData(data, FOOTER_ELEMENT_PEN_ID);
             var inkIdVector = GetData(data, FOOTER_ELEMENT_INK_ID);
 
@@ -1204,8 +1218,6 @@ namespace QvPen.UdonScript
             lineInstance.GetComponentInChildren<MeshCollider>(true).gameObject.layer = (int)inkInfo.y;
             QvPenUtilities.SetParentAndResetLocalTransform(
                 lineInstance.transform, (int)inkInfo.z == 1 ? inkPoolSynced : inkPoolNotSynced);
-
-            var positionCount = data.Length - GetFooterLength(data);
 
             var line = lineInstance.GetComponent<LineRenderer>();
 
@@ -1250,7 +1262,13 @@ namespace QvPen.UdonScript
                 lineRenderer.widthMultiplier = tmpWidthMultiplier;
             }
 
-            inkCollider.GetComponent<MeshCollider>().sharedMesh = mesh;
+            if (mesh.vertexCount == 0)
+            {
+                Destroy(mesh);
+                return;
+            }
+
+            inkCollider.sharedMesh = mesh;
             inkCollider.gameObject.SetActive(true);
         }
 

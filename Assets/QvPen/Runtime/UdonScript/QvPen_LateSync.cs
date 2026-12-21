@@ -160,6 +160,7 @@ namespace QvPen.UdonScript
                 }
 
                 var ink = nextInk;
+                nextInk = null;
 
                 if (!Utilities.IsValid(ink))
                     ink = GetNextInk();
@@ -179,6 +180,12 @@ namespace QvPen.UdonScript
                         }
 
                         var data = pen._PackData(ink, QvPen_Pen_Mode.Draw, inkIdVector, ownerIdVector);
+                        if (data == null)
+                        {
+                            ink = GetNextInk();
+                            continue;
+                        }
+
                         var length = data.Length;
 
                         dataList.Add(new DataToken(data));
@@ -188,16 +195,19 @@ namespace QvPen.UdonScript
                         ink = GetNextInk();
 
                         if (!Utilities.IsValid(ink))
-                        {
-                            nextInk = null;
                             break;
-                        }
 
                         if (totalLength + ink.positionCount > 80)
                         {
                             nextInk = ink;
                             break;
                         }
+                    }
+
+                    if (lengthList.Count == 0)
+                    {
+                        SendEndSignal();
+                        return;
                     }
 
                     var lengthVectors = new Vector3[(lengthList.Count + 2) / 3];
